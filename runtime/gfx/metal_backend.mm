@@ -486,6 +486,42 @@ std::atomic<bool>          g_window_really_key{false};  // real isKeyWindow, unm
 extern "C" int gfx_window_is_really_key(void) {
     return g_window_really_key.load(std::memory_order_relaxed) ? 1 : 0;
 }
+// ── MK_ FLAGS — SOUS WINDOWS, CHAQUE MESSAGE SOURIS PORTE L'ETAT DE TOUS LES BOUTONS ──
+//
+// Le wParam d'un WM_MOUSEMOVE / WM_*BUTTONDOWN / WM_*BUTTONUP / WM_MOUSEWHEEL a ses
+// bits bas remplis par USER32 avec l'etat COURANT : MK_LBUTTON 0x1, MK_RBUTTON 0x2,
+// MK_SHIFT 0x4, MK_CONTROL 0x8, MK_MBUTTON 0x10, MK_XBUTTON1/2 0x20/0x40. Le jeu
+// n'a AUCUNE autre source d'etat (son IAT n'importe ni GetAsyncKeyState ni GetKeyState
+// ni Raw Input) : tout ce qu'il sait des boutons vient de ces bits.
+//
+// Le port envoyait des constantes (1 sur LBUTTONDOWN, 2 sur RBUTTONDOWN, 0 partout
+// ailleurs). Deux consequences, exactement les deux symptomes du joueur :
+//   . WM_MOUSEMOVE wp=0 pendant qu'on tient un bouton => le jeu lit « relache » a
+//     chaque mouvement ; le maintien retombe en clic bref des que la souris bouge ;
+//   . RBUTTONDOWN wp=2 pendant que LMB est tenu => le jeu lit « LMB relache ».
+//
+// On tient donc l'etat nous-memes, sur les messages de bouton eux-memes, et on le
+// compose dans chaque wParam. Atomique : la pompe AppKit et le BO2_CLICKPIPE sont
+// deux fils distincts.
+enum : uint32_t { MK_L = 0x0001, MK_R = 0x0002, MK_SHIFT = 0x0004,
+                  MK_CTRL = 0x0008, MK_M = 0x0010, MK_X1 = 0x0020, MK_X2 = 0x0040 };
+static std::atomic<uint32_t> g_mouse_btn{0};
+static void mouse_btn_set(uint32_t bit, bool down) {
+    if (down) g_mouse_btn.fetch_or(bit, std::memory_order_relaxed);
+    else      g_mouse_btn.fetch_and(~bit, std::memory_order_relaxed);
+}
+// Les modificateurs, eux, se lisent sur l'evenement : AppKit les donne a jour.
+static uint32_t mouse_mods(NSEvent* e) {
+    const NSEventModifierFlags m = [e modifierFlags];
+    uint32_t wp = 0;
+    if (m & NSEventModifierFlagShift)   wp |= MK_SHIFT;
+    if (m & NSEventModifierFlagControl) wp |= MK_CTRL;
+    return wp;
+}
+static uint32_t mouse_flags(NSEvent* e) {
+    return g_mouse_btn.load(std::memory_order_relaxed) | mouse_mods(e);
+}
+
 // 🔴 C16 (2026-09-26) — LE POINTEUR N'EST TENU QU'APRÈS UN CLIC DANS LA FENÊTRE.
 // Avant, « fenêtre au premier plan » suffisait : un run de mesure ouvre sa fenêtre au
 // premier plan, le jeu recentre le pointeur dès qu'il s'écarte de 220 points, et le testeur
@@ -494,11 +530,17 @@ extern "C" int gfx_window_is_really_key(void) {
 // on tient après un clic DANS la fenêtre ; ⌘ (seul ou ⌘-Tab) ou la perte du premier plan
 // rendent. Seuls les vrais NSEvent comptent : les clics injectés par BO2_CLICKPIPE vont
 // dans la file de l'invité, pas ici, et ne tiennent donc jamais le pointeur.
+extern "C" void mouse_gc_capture(int on);   // Phase C (runtime/input/mouse_gc.mm)
+extern "C" void mouse_gc_start(void);
 static std::atomic<bool> g_pointer_engaged{false};
 static void pointer_engage(bool on, const char* why) {
     if (g_pointer_engaged.exchange(on, std::memory_order_relaxed) != on)
         fprintf(stderr, "[CURSOR] pointeur %s (%s)%s\n", on ? "TENU" : "rendu", why,
                 on ? " — ⌘ pour le rendre" : "");
+    if (!on) {   // bouton perdu avec le focus : ne jamais le laisser « tenu » ; capture delta rendue
+        g_mouse_btn.store(0, std::memory_order_relaxed);
+        mouse_gc_capture(0);
+    }
 }
 extern "C" int gfx_pointer_engaged(void) {
     return g_pointer_engaged.load(std::memory_order_relaxed) ? 1 : 0;
@@ -3705,11 +3747,15 @@ void clickpipe_thread(std::string path) {
             // Motion first even for a click: engines that hit-test against a
             // CACHED cursor position, rather than the message's own lParam, see
             // nothing at all from a button message that arrives out of nowhere.
-            in_push(0x0200, 0, lp);                       // WM_MOUSEMOVE
+            in_push(0x0200, g_mouse_btn.load(std::memory_order_relaxed), lp);   // WM_MOUSEMOVE
             if (move) continue;
-            in_push(right ? 0x0204u : 0x0201u, right ? 2u : 1u, lp);   // *BUTTONDOWN
+            mouse_btn_set(right ? MK_R : MK_L, true);
+            in_push(right ? 0x0204u : 0x0201u,
+                    g_mouse_btn.load(std::memory_order_relaxed), lp);           // *BUTTONDOWN
             std::this_thread::sleep_for(std::chrono::milliseconds(hold));
-            in_push(right ? 0x0205u : 0x0202u, 0u, lp);                // *BUTTONUP
+            mouse_btn_set(right ? MK_R : MK_L, false);
+            in_push(right ? 0x0205u : 0x0202u,
+                    g_mouse_btn.load(std::memory_order_relaxed), lp);           // *BUTTONUP
         }
     }
     fprintf(stderr, "[CLICKPIPE] reader ended\n");
@@ -3897,15 +3943,35 @@ bool in_translate(NSEvent* e) {
         case NSEventTypeMouseMoved:
         case NSEventTypeLeftMouseDragged:
         case NSEventTypeRightMouseDragged:
-            in_push(0x0200, 0, mouse_lparam(e));  return false;
+        case NSEventTypeOtherMouseDragged:
+            // wp = etat de TOUS les boutons tenus, comme USER32 (voir MK_ FLAGS).
+            in_push(0x0200, mouse_flags(e), mouse_lparam(e));  return false;
         case NSEventTypeLeftMouseDown:
-            in_push(0x0201, 1, mouse_lparam(e));  return false;
+            mouse_btn_set(MK_L, true);
+            in_push(0x0201, mouse_flags(e), mouse_lparam(e));  return false;
         case NSEventTypeLeftMouseUp:
-            in_push(0x0202, 0, mouse_lparam(e));  return false;
+            mouse_btn_set(MK_L, false);
+            in_push(0x0202, mouse_flags(e), mouse_lparam(e));  return false;
         case NSEventTypeRightMouseDown:
-            in_push(0x0204, 2, mouse_lparam(e));  return false;
+            mouse_btn_set(MK_R, true);
+            in_push(0x0204, mouse_flags(e), mouse_lparam(e));  return false;
         case NSEventTypeRightMouseUp:
-            in_push(0x0205, 0, mouse_lparam(e));  return false;
+            mouse_btn_set(MK_R, false);
+            in_push(0x0205, mouse_flags(e), mouse_lparam(e));  return false;
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeOtherMouseUp: {
+            const NSInteger b = [e buttonNumber];
+            const bool down = [e type] == NSEventTypeOtherMouseDown;
+            if (b == 2) {
+                mouse_btn_set(MK_M, down);
+                in_push(down ? 0x0207u : 0x0208u, mouse_flags(e), mouse_lparam(e));
+            } else if (b == 3 || b == 4) {
+                mouse_btn_set(b == 3 ? MK_X1 : MK_X2, down);
+                const uint32_t xb = (b == 3 ? 1u : 2u) << 16;   // high word: XBUTTON1/2
+                in_push(down ? 0x020Bu : 0x020Cu, mouse_flags(e) | xb, mouse_lparam(e));
+            }
+            return false;
+        }
         // Molette / pavé tactile -> WM_MOUSEWHEEL (120 par cran, mot haut du wParam). Le pavé donne des
         // points continus : on les cumule, un cran tous les 24 points ; l'inertie est ignorée pour qu'un
         // geste ne fasse pas défiler dix armes.
@@ -3917,7 +3983,9 @@ bool in_translate(NSEvent* e) {
             while (acc >= step || acc <= -step) {
                 const int16_t d = acc > 0 ? 120 : -120;
                 acc -= acc > 0 ? step : -step;
-                in_push(0x020A, (uint32_t)(uint16_t)d << 16, mouse_lparam(e));
+                // low word of wParam = MK_ flags, as on every mouse message.
+                in_push(0x020A, ((uint32_t)(uint16_t)d << 16) |
+                                (mouse_flags(e) & 0xffffu), mouse_lparam(e));
             }
             return false;
         }
@@ -4123,6 +4191,7 @@ static void present_report() {
 static uint64_t g_drawables_nil = 0;   // P774 : nextDrawable sans drawable (fenêtre réduite ?)
 extern "C" bool gfx_pump_once() {
     if (!g_open.load()) return false;
+    mouse_gc_start();          // Phase C : deltas peripherique (tap / GCMouse / absolu)
     keypipe_start_once();
     clickpipe_start_once();
     @autoreleasepool {
@@ -6823,3 +6892,11 @@ extern "C" int gfx_texture_dims(uint32_t obj, uint32_t* w, uint32_t* h) {
 
 extern "C" uint64_t gfx_presented_frames() { return g_frames.load(); }
 extern "C" uint64_t gfx_guest_frames() { return g_guest_frames.load(); }   // [A-COUP] : le veilleur (kernel32_impl.cpp)
+
+// ── PHASE C : deltas souris par rapport peripherique ─────────────────────────
+// Le fichier est INCLUS ici plutot qu'ajoute a la liste de tools/boot.py :
+// signature.sh compte boot.py dans la signature du LIFT (il pilote Remill), donc
+// y ajouter un fichier runtime faisait croire que le lift du jeu avait change et
+// relancait une conversion complete (des heures) au lieu d'un simple relink.
+// Inclus dans cette unite, exactement les memes drapeaux (-fobjc-arc) s'appliquent.
+#include "../input/mouse_gc.mm"

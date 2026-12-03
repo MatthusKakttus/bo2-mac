@@ -34,6 +34,12 @@ extern "C" void gfx_pointer_pinned(void);                  // le jeu vient de re
 extern "C" int gfx_pointer_to_guest(double px, double py, double* gx, double* gy);   // screen point -> game buffer
                                                            // pixels; 0 while the window geometry is stale
 extern "C" int gfx_driven_pointer(double* x, double* y);   // BO2_CLICKPIPE_POINTER: pointer driven by the pipe
+// Phase C (runtime/input/mouse_gc.mm): per-device-report deltas. `take` drains the
+// accumulator; it returns 1 only when the deltas were produced while captured.
+extern "C" int  mouse_gc_take(double ax, double ay, int* dx, int* dy);
+extern "C" int  mouse_gc_active(void);
+extern "C" int  mouse_gc_captured(void);
+extern "C" void mouse_gc_capture(int on);
 
 
 extern "C" {
@@ -598,18 +604,111 @@ static void ct_get(double rx, double ry) {
     }
 }
 
+// ── [SOURIS-10S] — LA GRANULARITE REELLE DE LA SOURCE SOURIS ──────────────────
+//
+// Phase A : MESURE SEULE, aucun changement de comportement. La camera est nourrie
+// par GetCursorPos, qui lit la position du curseur du WINDOW SERVER. macOS livre le
+// mouvement a l'application en UN SEUL BLOC PAR RAFRAICHISSEMENT d'ecran, donc a
+// 100+ images/s beaucoup de lectures recoivent une position IDENTIQUE a la
+// precedente et la vue tourne par paliers de frequence d'ecran — le « ca rame »
+// ressenti alors que le compteur affiche 100 i/s. Cette ligne chiffre le phenomene
+// sur la machine du joueur AVANT qu'aucune correction ne soit ecrite.
+//
+//   lectures/s   appels a GetCursorPos par seconde EN VISEE (≈ images/s)
+//   immobiles    lectures qui n'ont rapporte AUCUN mouvement (doublons de la source)
+//   mouvements/s DEBIT REEL de la souris tel que le jeu peut le voir — le chiffre a
+//                comparer aux images/s : s'il plafonne vers la frequence d'ecran, la
+//                source est le goulet, pas le rendu ni la boucle d'entree
+//   ecart max    plus long intervalle entre deux lectures qui ont bouge, en ms
+//   suite max    plus longue suite de lectures immobiles d'affilee (le « bloc »)
+//
+// On ne compte QUE les lectures en visee (g_visee) : en menu le curseur est souvent
+// immobile et les doublons n'y veulent rien dire. Le recentrage du pointeur tenu
+// fausse une mesure de POSITION brute ; les quatre chiffres ci-dessus sont, eux,
+// insensibles aux warps (un warp produit une lecture qui bouge, pas un doublon).
+// Active par BO2_MOUSE_PROBE=1 ; sans lui, aucun compteur et aucune ligne.
+static struct {
+    bool arme;
+    double t_ligne;
+    uint64_t lectures, immobiles, mouvements;
+    uint64_t suite, suite_max;
+    double t_mouvement;
+    bool have_mouvement;
+    double ecart_max;
+} g_sr;
+
+static void sr_get(bool motion, bool visee) {
+    static const bool probe = bo2_getenv("BO2_MOUSE_PROBE") != nullptr;
+    if (!probe) return;
+    const double now = ct_now();
+    if (!g_sr.arme) {
+        g_sr.arme = true;
+        g_sr.t_ligne = now; g_sr.t_mouvement = now;
+        return;
+    }
+    if (visee) {
+        g_sr.lectures++;
+        if (motion) {
+            g_sr.mouvements++;
+            if (g_sr.suite > g_sr.suite_max) g_sr.suite_max = g_sr.suite;
+            g_sr.suite = 0;
+            if (g_sr.have_mouvement) {
+                const double ecart = now - g_sr.t_mouvement;
+                if (ecart > g_sr.ecart_max) g_sr.ecart_max = ecart;
+            }
+            g_sr.t_mouvement = now; g_sr.have_mouvement = true;
+        } else {
+            g_sr.immobiles++;
+            g_sr.suite++;
+        }
+    }
+    if (now - g_sr.t_ligne >= 10.0) {
+        const double dt = now - g_sr.t_ligne;
+        if (g_sr.lectures) {
+            if (g_sr.suite > g_sr.suite_max) g_sr.suite_max = g_sr.suite;   // suite en cours
+            fprintf(stderr, "[SOURIS-10S] %.0f lectures/s, %llu immobiles sur %llu (%.0f%%), "
+                            "%llu mouvements/s, ecart max %.1f ms, suite max %llu\n",
+                    (double)g_sr.lectures / dt, (unsigned long long)g_sr.immobiles,
+                    (unsigned long long)g_sr.lectures,
+                    100.0 * (double)g_sr.immobiles / (double)g_sr.lectures,
+                    (unsigned long long)llround((double)g_sr.mouvements / dt),
+                    g_sr.ecart_max * 1e3, (unsigned long long)g_sr.suite_max);
+        }
+        g_sr.lectures = g_sr.immobiles = g_sr.mouvements = 0;
+        g_sr.suite = g_sr.suite_max = 0;
+        g_sr.ecart_max = 0;
+        g_sr.have_mouvement = false;
+        g_sr.t_ligne = now;
+    }
+}
+
 static void impl_GetCursorPos(State& s) {
     // GetCursorPos(@point) — stdcall 1 arg
     uint32_t pt_ptr = win32_arg(s, 0);
     g_n_cursor_poll++;
     if (pt_ptr) {
         double rx, ry; cursor_real(rx, ry);
-        ct_get(rx, ry);
+        // Phase C : drainer a CHAQUE lecture — hors visee cela calibre GCMouse et
+        // jette les deltas des menus ; en visee cela donne le mouvement du peripherique.
+        int mdx = 0, mdy = 0;
+        const bool have_delta = mouse_gc_take(rx, ry, &mdx, &mdy) != 0;
+        const bool captured = mouse_gc_captured() != 0;
+        // Le temoin de distance lit un curseur GELE pendant la capture : sans objet.
+        if (!captured) ct_get(rx, ry);
         if (!g_cursor_init) {
             g_cursor_init = true;
             g_virt_x = rx; g_virt_y = ry;
             g_real_ref_x = rx; g_real_ref_y = ry;
         }
+        // Sortie de capture : le curseur physique est rendu a sa place (figee), et
+        // les menus doivent le retrouver la, pas sur l'ancien centre virtuel.
+        static bool was_captured = false;
+        if (was_captured && !captured) {
+            g_virt_x = rx; g_virt_y = ry;
+            g_real_ref_x = rx; g_real_ref_y = ry;
+            g_cursor_init = true;
+        }
+        was_captured = captured;
         // BO2_FORCE_FOCUS fait croire à l'invité qu'il est au premier plan ; sous Windows,
         // un jeu en arrière-plan ne voit pas la souris des autres applications. Le testeur,
         // 2026-09-26 : « quand je suis sur d'autres logiciels, le curseur fait tourner la
@@ -618,14 +717,25 @@ static void impl_GetCursorPos(State& s) {
         // key, and without a read that moves, the menu neither hovers nor hits anything.
         double px_, py_;
         if (!gfx_window_is_really_key() && !gfx_driven_pointer(&px_, &py_)) { g_real_ref_x = rx; g_real_ref_y = ry; }
-        // The delta is rounded, not truncated: a pointer read back a hair short of where it was put would
-        // otherwise turn the camera by one count every frame.
-        const double vx = g_virt_x + (double)lround(rx - g_real_ref_x);
-        const double vy = g_virt_y + (double)lround(ry - g_real_ref_y);
+        // En visee, le delta vient du peripherique (Phase C) ; sinon la position
+        // absolue du curseur, arrondie (un poil court, sinon la camera tourne d'un
+        // compte a chaque image).
+        double vx, vy; bool bouge;
+        if (g_visee && captured && have_delta) {
+            vx = g_virt_x + (double)mdx;
+            vy = g_virt_y + (double)mdy;
+            bouge = mdx != 0 || mdy != 0;
+            g_virt_x = vx; g_virt_y = vy;   // accumulation entre deux recentrages
+        } else {
+            vx = g_virt_x + (double)lround(rx - g_real_ref_x);
+            vy = g_virt_y + (double)lround(ry - g_real_ref_y);
+            bouge = vx != g_virt_x || vy != g_virt_y;
+        }
         win32_mem_write32(pt_ptr,     (uint32_t)(int32_t)vx);
         win32_mem_write32(pt_ptr + 4, (uint32_t)(int32_t)vy);
-        if (g_lu_bouge && ++g_sans_reponse >= 3) g_visee = false;
-        g_lu_bouge = vx != g_virt_x || vy != g_virt_y;
+        if (g_lu_bouge && ++g_sans_reponse >= 3) { g_visee = false; mouse_gc_capture(0); }
+        g_lu_bouge = bouge;
+        sr_get(bouge, g_visee);            // [SOURIS-10S] : Phase A, mesure seule
         if (g_visee) gfx_pointer_pinned();
     }
     s.gpr.rax.dword = 1;
@@ -695,14 +805,17 @@ static void impl_SetCursorPos(State& s) {
     if (menu_clamp || !gfx_window_is_really_key() || !gfx_pointer_engaged() || !grab_ok || !centre_frais) {
         g_real_ref_x = rx; g_real_ref_y = ry;
         g_cursor_init = true;
+        mouse_gc_capture(0);       // Phase C : menu / hors focus -> curseur rendu
         s.gpr.rax.dword = 1;
         win32_stdcall_ret(s, 2);
         return;
     }
     gfx_pointer_pinned();
     g_visee = true; g_lu_bouge = false; g_sans_reponse = 0;
+    mouse_gc_capture(1);           // Phase C : visee confirmee par un recentrage du jeu
     g_ct.tenus++;
-    if (drift > kDrift) {
+    // En capture delta le curseur est dissocie : il ne derive pas, donc pas de warp.
+    if (drift > kDrift && !mouse_gc_captured()) {
         if (CGWarpMouseCursorPosition(CGPointMake(cx, cy)) != kCGErrorSuccess) g_ct.err++;
         g_ct.warps++;
         g_ct.t_warp = g_ct.t_set;

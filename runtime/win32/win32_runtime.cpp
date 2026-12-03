@@ -16008,6 +16008,36 @@ extern "C" uint32_t win32_send_message(State* s, uint32_t hwnd, uint32_t msg,
             }
         }
     }
+    // ── BO2_MOUSE_BTN : BOUTON TENU PENDANT UN MOUVEMENT — le symptome exact ──
+    // « maintenir puis bouger = un simple clic », et « tenir L puis cliquer R
+    // relache L ». Sous Windows, le wParam de CHAQUE message souris porte les
+    // MK_ flags de TOUS les boutons tenus. On suit donc l'etat des boutons sur
+    // les messages eux-memes (pas sur wParam, c'est wParam qui est faux) et on
+    // dit ce que porte chaque mouvement fait bouton(s) tenu(s). Le port envoie
+    // wp=0 : le jeu lit « relache » a chaque mouvement et ne voit qu'un appui
+    // bref. Ces lignes sont la preuve cherchee ; ~40 au plus.
+    //
+    // PROPRE DRAPEAU, PAS BO2_IN_PROBE : la sonde [WNDPROC] complete imprime a
+    // chaque message et, en multijoueur, a suffi a faire echouer une init sur
+    // deux (fastfiles charges en asynchrone, attentes a timeout) — un premier
+    // run est mort sur « Could not load default asset consolefont », les deux
+    // suivants sont passes. La mesure souris ne doit dependre d'aucune sonde
+    // lourde : celle-ci ne parle qu'en presence d'un bouton tenu.
+    static const bool btns = bo2_getenv("BO2_MOUSE_BTN") != nullptr;
+    static bool tenu_l = false, tenu_r = false;
+    if (btns) {
+        if (msg == 0x0201) tenu_l = true;
+        else if (msg == 0x0202) tenu_l = false;
+        else if (msg == 0x0204) tenu_r = true;
+        else if (msg == 0x0205) tenu_r = false;
+        if (msg == 0x0200 && (tenu_l || tenu_r)) {
+            static uint32_t n_tenu = 0;
+            if (++n_tenu <= 40)
+                fprintf(stderr, "[WNDPROC tenu #%u] WM_MOUSEMOVE wp=0x%x avec %s%s tenu%s\n",
+                        n_tenu, wp, tenu_l ? "LMB" : "", tenu_r ? "RMB" : "",
+                        (wp & 3u) ? "" : "  <-- le jeu lit « relache »");
+        }
+    }
     if (bo2_getenv("BO2_IN_PROBE")) {
         // SEPARATE BUDGETS PER MESSAGE CLASS. A single shared cap is a trap this
         // project has paid for repeatedly (the 200-draw cap that was really a
