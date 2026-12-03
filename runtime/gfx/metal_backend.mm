@@ -27,6 +27,7 @@
 #include <mach/mach.h>
 #include <IOKit/IOKitLib.h>
 #include "../win32/bo2_getenv.h"
+#include "../win32/guest_monitor.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
@@ -196,10 +197,10 @@ struct UiBatch {                       // tex = guest texture object id
 std::mutex               g_ui_mu;
 std::vector<UiVert>      g_ui_verts;      // last complete frame, guest-side order
 std::vector<UiBatch>     g_ui_batches;
-float                    g_ui_vw = 1920.f, g_ui_vh = 1080.f;
+float                    g_ui_vw = (float)guest_monitor_w(), g_ui_vh = (float)guest_monitor_h();
 // The backbuffer size the DXGI shim advertises to the guest. Screen
 // viewports are expressed in it and have to be mapped onto the drawable.
-float                    g_guest_bb_w = 1920.f, g_guest_bb_h = 1080.f;
+float                    g_guest_bb_w = (float)guest_monitor_w(), g_guest_bb_h = (float)guest_monitor_h();
 bool                     g_ui_ready = false;
 uint64_t                 g_ui_frames = 0;
 
@@ -520,9 +521,10 @@ extern "C" void gfx_pointer_pinned(void) {
 }
 // MENU POINTER OFFSET (issue #6: "I can't switch from Graphics to Advanced"). The game reads its menu pointer with
 // GetCursorPos then ScreenToClient, and divides the result by its RENDER size. On Windows the client area is the
-// render size. Here the window is in points (e.g. 1280x720), the game's 1920x1080 image is fitted into it by
-// CoreAnimation (kCAGravityResizeAspect, bars possible), and ScreenToClient subtracted the origin the game gave to
-// CreateWindowEx instead of the real window's. The game's pointer landed far from the macOS one, so a click on a tab
+// render size. Here the window is in points (e.g. 1280x720), the game's guest-sized image (1920x1080 by default,
+// 1920x1200 via BO2_RENDER) is fitted into it by CoreAnimation (kCAGravityResizeAspect, bars possible), and
+// ScreenToClient subtracted the origin the game gave to CreateWindowEx instead of the real window's.
+// The game's pointer landed far from the macOS one, so a click on a tab
 // hit something else. This turns a global screen point (points, top-left origin) into game buffer pixels.
 // Returns 0 while the window geometry is stale.
 static std::atomic<double> g_area_x{0}, g_area_y{0}, g_area_w{0}, g_area_h{0};   // contentView, global points
@@ -1204,7 +1206,7 @@ static uint64_t g_lb_groups, g_lb_novp;   // 🎯 LETTERBOX — voir la boucle d
 // tire dans deux runs). La PREMIERE dit « on n'a pas de cible pour ce groupe,
 // donc c'est l'ecran » — une passe d'ombre dont on a rate le
 // CreateRenderTargetView atterrirait sur le drawable, etiree par une
-// transformation letterbox calibree sur 1920x1080.
+// transformation letterbox calibree sur la resolution invitee (1920x1080, ou 1920x1200 sous BO2_RENDER).
 // Et le recensement ne pouvait pas le voir : il n'imprimait que le viewport du
 // groupe COURANT aux puissances de deux. Douze echantillons sur 16 384 groupes
 // ne sont pas une distribution — on histogramme, on n'echantillonne pas.
@@ -1992,8 +1994,8 @@ void encode_real_draw(id<MTLRenderCommandEncoder> enc2, RealDrawRec& r,
                             if (pv[1] < y0) y0 = pv[1];
                             if (pv[1] > y1) y1 = pv[1];
                         }
-                        float vw = r.vp[2] > 1.f ? r.vp[2] : 1920.f;
-                        float vh = r.vp[3] > 1.f ? r.vp[3] : 1080.f;
+                        float vw = r.vp[2] > 1.f ? r.vp[2] : (float)guest_monitor_w();
+                        float vh = r.vp[3] > 1.f ? r.vp[3] : (float)guest_monitor_h();
                         if (seen >= 3 && (x1 - x0) > 0.7f * vw && (y1 - y0) > 0.7f * vh) {
                             static uint64_t nhw = 0;
                             if (++nhw == 1 || (nhw % 4000) == 0)
@@ -4301,8 +4303,9 @@ extern "C" bool gfx_pump_once() {
             const CGFloat sc = g_layer.contentsScale > 0 ? g_layer.contentsScale : 1;
             // 10-21 : l'image a la taille du tampon arriere du JEU, pas celle de la fenetre ; CoreAnimation
             // l'agrandit en gardant les proportions. A la taille de la fenetre (2560x1440 Retina pour un jeu
-            // en 1920x1080), les shaders qui lisent une cible d'apres la position du pixel (profondeur du
-            // reticule, scanner, copie d'ecran) lisaient au mauvais endroit. BO2_DRAWABLE_FENETRE=1 : l'ancien.
+            // en 1920x1080, ou 1920x1200 sous BO2_RENDER), les shaders qui lisent une cible d'apres la
+            // position du pixel (profondeur du reticule, scanner, copie d'ecran) lisaient au mauvais endroit.
+            // BO2_DRAWABLE_FENETRE=1 : l'ancien.
             static const bool fenetre = bo2_env_on("BO2_DRAWABLE_FENETRE", false);
             if (!fenetre) g_layer.contentsGravity = kCAGravityResizeAspect;
             const CGSize want = fenetre ? CGSizeMake(v.bounds.size.width * sc, v.bounds.size.height * sc)
@@ -5718,12 +5721,13 @@ extern "C" bool gfx_pump_once() {
                     if (!vp_set || ((vp_par_dessin || prof) && vp_ref && memcmp(draws[z].vp, vp_ref, sizeof draws[z].vp) != 0)) {
                         const float* v = draws[z].vp;
                         if (v[2] > 0.f && v[3] > 0.f) {
-                            // THE GUEST THINKS ITS BACKBUFFER IS 1920x1080 — the DXGI
-                            // shim advertises exactly that (BufferDesc 1920x1080, the
-                            // one display mode, the output rect). The drawable is
-                            // whatever size the window is. Setting the guest's
-                            // viewport verbatim therefore draws a 1920x1080 image into
-                            // a 1280x720 surface: Metal clips it, so everything comes
+                            // THE GUEST THINKS ITS BACKBUFFER IS THE GUEST MONITOR —
+                            // 1920x1080 by default, 1920x1200 under BO2_RENDER. The
+                            // DXGI shim advertises exactly that (BufferDesc, the one
+                            // display mode, the output rect). The drawable is whatever
+                            // size the window is. Setting the guest's viewport verbatim
+                            // therefore draws a guest-sized image into a 1280x720
+                            // surface: Metal clips it, so everything comes
                             // out 1.5x too big and the CENTRE of the picture lands at
                             // (960,540) instead of (640,360) — which is exactly the
                             // "Dolby logo cropped into the bottom-right" the user

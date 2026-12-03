@@ -2,6 +2,8 @@
 # play_steam.sh zm|mp|sp [BO2_X=…] — JOUER sur l'exécutable Steam, sans minuteur. Contrôles :
 # ZQSD par position, visée à la souris ou au trackpad (pointeur tenu après un
 # clic dans la fenêtre, ⌘ le rend), son actif. Arrêt : fermer la fenêtre.
+# Résolution de rendu : 1920x1080 (16:9, défaut). BO2_RENDER=1920x1200 pour le 16:10 :
+#   scripts/play_steam.sh sp BO2_RENDER=1920x1200
 set -u
 cd "$(dirname "$0")/.."
 case "${1:-}" in

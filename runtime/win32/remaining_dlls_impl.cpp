@@ -728,7 +728,7 @@ extern "C" uint32_t gfx_draw_record_size(void) { return (uint32_t)sizeof(GfxDraw
 // Last PSSetShaderResources seen, so a draw with no texture can be attributed to the
 // bind rather than to the lookup.
 static uint32_t g_last_srv_start = 0, g_last_srv_num = 0, g_last_srv_obj = 0;
-static float g_vp_now[6] = {0.f, 0.f, 1920.f, 1080.f, 0.f, 1.f};
+static float g_vp_now[6] = {0.f, 0.f, (float)guest_monitor_w(), (float)guest_monitor_h(), 0.f, 1.f};
 static uint32_t g_ui_vscb0 = 0;
 static uint32_t g_ui_topo = 4;     // D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
 static uint32_t g_ui_ring_off = 0;
@@ -1177,7 +1177,7 @@ struct UiBatch {
 };
 static std::vector<UiVert>  g_ui_v;
 static std::vector<UiBatch> g_ui_b;
-static float  g_ui_vpw = 1920.f, g_ui_vph = 1080.f;
+static float  g_ui_vpw = (float)guest_monitor_w(), g_ui_vph = (float)guest_monitor_h();
 static int    g_ui_probe = [] { const char* e = bo2_getenv("BO2_UI_PROBE"); return e ? atoi(e) : 0; }();
 
 // Dump a texture's raw bytes to geo_tex_<obj>.bin (once) and a metadata line.
@@ -3565,8 +3565,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
                 win32_mem_write16(d + i * 2, (uint16_t)(i < (int)sizeof(dn) ? (uint8_t)dn[i] : 0));
             win32_mem_write32(d + 64, 0);        // left
             win32_mem_write32(d + 68, 0);        // top
-            win32_mem_write32(d + 72, kGuestMonitorW);   // right
-            win32_mem_write32(d + 76, kGuestMonitorH);   // bottom
+            win32_mem_write32(d + 72, guest_monitor_w());   // right
+            win32_mem_write32(d + 76, guest_monitor_h());   // bottom
             win32_mem_write32(d + 80, 1);        // AttachedToDesktop
             win32_mem_write32(d + 84, 1);        // Rotation = IDENTITY
             win32_mem_write32(d + 88, ++t_fake_handle_counter);   // HMONITOR
@@ -3576,7 +3576,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
     }
     // IDXGIOutput::GetDisplayModeList(this, EnumFormat, Flags, pNumModes, pDesc)
     // — slot 8. First call pDesc=NULL -> write *pNumModes=count; second call
-    // fills pDesc[]. Advertise a single 1920x1080@60 mode. DXGI_MODE_DESC (28B):
+    // fills pDesc[]. Advertise ONE @60 mode at the guest resolution (1920x1080 by
+    // default, 1920x1200 under BO2_RENDER, as guest_monitor.h describes). DXGI_MODE_DESC (28B):
     //   Width@0, Height@4, RefreshRate{Num@8,Den@12}, Format@16, Scanline@20, Scaling@24.
     if (iface == D3D_IF_OUTPUT && slot == 8) {
         uint32_t pNum = arg(3), pDesc = arg(4);
@@ -3585,8 +3586,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
             else {
                 uint32_t n = win32_mem_read32(pNum);
                 if (n >= 1) {
-                    win32_mem_write32(pDesc + 0, kGuestMonitorW);
-                    win32_mem_write32(pDesc + 4, kGuestMonitorH);
+                    win32_mem_write32(pDesc + 0, guest_monitor_w());
+                    win32_mem_write32(pDesc + 4, guest_monitor_h());
                     win32_mem_write32(pDesc + 8, 60);     // RefreshRate.Numerator
                     win32_mem_write32(pDesc + 12, 1);     // RefreshRate.Denominator
                     win32_mem_write32(pDesc + 16, 87);    // DXGI_FORMAT_B8G8R8A8_UNORM
@@ -3629,8 +3630,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
                 uint32_t d = arg(1);
                 if (d) {
                     for (int i = 0; i < 11; i++) win32_mem_write32(d + i * 4, 0);
-                    win32_mem_write32(d + 0, 1920);   // Width
-                    win32_mem_write32(d + 4, 1080);   // Height
+                    win32_mem_write32(d + 0, guest_monitor_w());   // Width
+                    win32_mem_write32(d + 4, guest_monitor_h());   // Height
                     win32_mem_write32(d + 8, 1);      // MipLevels
                     win32_mem_write32(d + 12, 1);     // ArraySize
                     win32_mem_write32(d + 16, 87);    // Format B8G8R8A8_UNORM
@@ -3960,8 +3961,8 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
         uint32_t d = arg(1);
         if (d) {
             for (int i = 0; i < 28; i++) win32_mem_write32(d + i * 4, 0);
-            win32_mem_write32(d + 0, 1920);        // BufferDesc.Width
-            win32_mem_write32(d + 4, 1080);        // BufferDesc.Height
+            win32_mem_write32(d + 0, guest_monitor_w());   // BufferDesc.Width
+            win32_mem_write32(d + 4, guest_monitor_h());   // BufferDesc.Height
             win32_mem_write32(d + 8, 60);          // RefreshRate.Numerator
             win32_mem_write32(d + 12, 1);          // RefreshRate.Denominator
             win32_mem_write32(d + 16, 87);         // Format B8G8R8A8_UNORM
@@ -4979,7 +4980,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
                 uint32_t pm = arg(5);
                 // GEOMETRY CAPTURE: a tracked buffer maps to ITS OWN backing so
                 // VB/IB don't alias; everything else keeps the shared scratch.
-                uint32_t data = map_scratch, pitch = 1920 * 4;
+                uint32_t data = map_scratch, pitch = guest_monitor_w() * 4;
                 // A DYNAMIC TEXTURE gets its own backing and its REAL row pitch.
                 // The shared scratch with a hardcoded 1920*4 pitch was fine for
                 // buffers and silently wrong for textures: the guest wrote each
@@ -5113,7 +5114,7 @@ extern "C" bool d3d_vtbl_dispatch(State& s, uint32_t addr) {
                 if (pm) {
                     win32_mem_write32(pm + 0, data);               // pData
                     win32_mem_write32(pm + 4, pitch);              // RowPitch
-                    win32_mem_write32(pm + 8, pitch * 1080);       // DepthPitch
+                    win32_mem_write32(pm + 8, pitch * guest_monitor_h());       // DepthPitch
                 }
                 break; }
             case 15: {                           // Unmap(pRes, Subresource)

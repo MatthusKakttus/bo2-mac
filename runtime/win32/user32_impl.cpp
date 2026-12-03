@@ -65,10 +65,10 @@ static void impl_GetSystemMetrics(State& s) {
     uint32_t result = 0;
     switch (index) {
         case 0:  // SM_CXSCREEN
-            result = kGuestMonitorW;
+            result = guest_monitor_w();
             break;
         case 1:  // SM_CYSCREEN
-            result = kGuestMonitorH;
+            result = guest_monitor_h();
             break;
         case 2:  // SM_CXVSCROLL
             result = 17; break;
@@ -85,9 +85,9 @@ static void impl_GetSystemMetrics(State& s) {
         case 8:  // SM_CYDLGFRAME
             result = 3; break;
         case 12: // SM_CXFULLSCREEN
-            result = kGuestMonitorW; break;
+            result = guest_monitor_w(); break;
         case 13: // SM_CYFULLSCREEN
-            result = kGuestMonitorH; break;
+            result = guest_monitor_h(); break;
         case 15: // SM_CYMENU
             result = 20; break;
         case 16: // SM_CXFRAME
@@ -111,9 +111,9 @@ static void impl_GetSystemMetrics(State& s) {
         case 29: // SM_CYMINIMIZED
             result = 28; break;
         case 30: // SM_CXMAXIMIZED
-            result = kGuestMonitorW + 8; break;
+            result = guest_monitor_w() + 8; break;
         case 31: // SM_CYMAXIMIZED
-            result = kGuestMonitorH + 8; break;
+            result = guest_monitor_h() + 8; break;
         case 32: // SM_NETWORK
             result = 3; break; // network present
         case 38: // SM_CMONITORS (Windows 98+)
@@ -162,8 +162,8 @@ static void impl_EnumDisplaySettingsA(State& s) {
         // This is a simplified layout matching Win32 DEVMODEA
         if (devmode_ptr) {
             win32_mem_write16(devmode_ptr + 0, 220);  // dmSize
-            win32_mem_write32(devmode_ptr + 104, kGuestMonitorW);
-            win32_mem_write32(devmode_ptr + 108, kGuestMonitorH);
+            win32_mem_write32(devmode_ptr + 104, guest_monitor_w());
+            win32_mem_write32(devmode_ptr + 108, guest_monitor_h());
             win32_mem_write32(devmode_ptr + 112, 32);  // dmBitsPerPel
             win32_mem_write32(devmode_ptr + 116, 60);  // dmDisplayFrequency
         }
@@ -187,7 +187,7 @@ static void impl_ChangeDisplaySettingsA(State& s) {
 static void impl_GetMonitorInfoA(State& s) {
     // GetMonitorInfoA(hmonitor, @mi) — stdcall 2 args
     uint32_t mi_ptr = win32_arg(s, 1);
-    const CGRect bounds = CGRectMake(0, 0, kGuestMonitorW, kGuestMonitorH);   // P657
+    const CGRect bounds = CGRectMake(0, 0, guest_monitor_w(), guest_monitor_h());   // P657
     if (mi_ptr) {
         // MONITORINFO: cbSize(4), rcMonitor(16), rcWork(16), dwFlags(4) = 40 bytes
         win32_mem_write32(mi_ptr, 40);  // cbSize
@@ -676,7 +676,8 @@ static void impl_SetCursorPos(State& s) {
     }();
     // BO2_MOUSE_MAP=1 (issue #6): in the "Full screen" display mode the campaign keeps the pointer inside its window
     // rect (its pointer-clamp routine: GetWindowRect, clamp to [left, right - 1] x [top, bottom - 1], SetCursorPos
-    // only when it clamped). That rect is 1920x1080 while the pointer moves in display points, so on a screen wider
+    // only when it clamped). That rect is the guest monitor (1920x1080 by default, 1920x1200 under BO2_RENDER) while
+    // the pointer moves in display points, so on a screen wider
     // than 1920 points, or with the window on a second display, the clamp fires in the menus (seen on 2026-11-23:
     // SetCursorPos(1919, 1079) then (0, 0)) and a held pointer was hidden and put back in the middle. The mouse-look
     // recentre goes to the middle of the rect, never to its edge: an edge point is the clamp. Re-anchor only.
