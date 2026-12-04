@@ -125,7 +125,8 @@ if [ -f "$R/from-source" ] && { [ ! -x "$W/boot_cache/$C/boot" ] || ! bash "$W/s
   fi
   [ $rc = 0 ] && [ -x "$W/boot_cache/$C/boot" ] || exit 0           # window closed: the preparation goes on without it
 fi
-cd "$W" && exec env BO2_PANNEAU=0 MTL_HUD_ENABLED=0 BO2_TITRE=0 scripts/launch.sh campagne
+# No mode given: launch.sh opens the campaign, or the player's BO2_GAMEMODE from the settings file.
+cd "$W" && exec env BO2_PANNEAU=0 MTL_HUD_ENABLED=0 BO2_TITRE=0 scripts/launch.sh
 EOF
 chmod +x "$APP/Contents/Resources/launcher.sh"
 

@@ -1,8 +1,10 @@
 #!/bin/bash
-# launch.sh <campagne|zombies|multi> [BO2_X=…] — THE launcher of the three modes, each at its main menu.
+# launch.sh [campagne|zombies|multi] [BO2_X=…] — THE launcher of the three modes, each at its main menu.
 # The game's menus switch from one mode to another (CAMPAIGN / ZOMBIES / MULTIPLAYER -> ShellExecuteA("steam://run/…")):
 # the runtime's relay (bo2_relais_jeu) waits for the current game to end, then calls this script back with that mode.
 #   BO2_NAME: player name on screen (default: the profile's).
+#   BO2_GAMEMODE (the settings file, or the caller's environment): the mode the app opens on when this script
+#   gets none — campaign, multiplayer or zombies. The relay always names its mode: its switches are not affected.
 # The relay only passes on BO2_NAME and MTL_HUD_ENABLED: the rest of one game's environment does not
 # suit the other (P-Z-NATIF-16j: the campaign stayed black with the Zombies environment).
 cd "$(dirname "$0")/.." || exit 1
@@ -18,7 +20,7 @@ echo "open files: $(ulimit -n) max"
 # bundle is read-only (its signature holds), the file is the player's. A variable already in the caller's
 # environment (the terminal) wins over the file. A template appears once, so the setting is discoverable.
 E="$HOME/.bo2-native/env"
-if [ ! -f "$E" ]; then mkdir -p "$HOME/.bo2-native" && printf '# Black Ops II settings: one NAME=value per line, read at every launch.\n# BO2_RENDER=1920x1200\n' > "$E" 2>/dev/null; fi
+if [ ! -f "$E" ]; then mkdir -p "$HOME/.bo2-native" && printf '# Black Ops II settings: one NAME=value per line, read at every launch.\n# BO2_RENDER=1920x1200 — 16:10 render resolution instead of the 16:9 default.\n# BO2_GAMEMODE=campaign — the mode the app opens on: campaign, multiplayer or zombies.\n' > "$E" 2>/dev/null; fi
 if [ -f "$E" ]; then
   while IFS='=' read -r k v; do
     case "$k" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac   # empty, comment or not a name: skip
@@ -26,7 +28,17 @@ if [ -f "$E" ]; then
     [ -z "${!k+x}" ] && export "$k=$v"
   done < "$E"
 fi
-MODE=${1:-campagne}; shift
+# The mode: the terminal and the relay name it ($1); the app's bundle gives none, and the player's choice
+# BO2_GAMEMODE decides (settings file, or the caller's environment), the campaign otherwise. The English
+# names are accepted alongside launch.sh's. An unknown value is refused aloud and falls back to the
+# campaign, never half supported — like BO2_RENDER's unknown values.
+MODE=${1:-${BO2_GAMEMODE:-campagne}}; shift
+case "$MODE" in
+  campaign|campagne) MODE=campagne ;;
+  multiplayer|multi) MODE=multi ;;
+  zombies|zm)        MODE=zombies ;;
+  *) echo "unknown mode: \"$MODE\" (campaign, multiplayer, zombies): campaign" >&2; MODE=campagne ;;
+esac
 NOM=${BO2_NAME:+BO2_NAME=$BO2_NAME}
 case "$MODE:${BO2_PANNEAU:-0}" in
   campagne:*) exec scripts/play_steam.sh sp ${NOM:+"$NOM"} "$@" ;;
