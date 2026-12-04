@@ -13,6 +13,19 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"   # launched by Finder (.ap
 # menu: BO2_SHOT captures "FAILED", silent relay to another mode (Too many open files, 10/24). The terminal gives 1 M.
 ulimit -n "$(/usr/sbin/sysctl -n kern.maxfilesperproc)" 2>/dev/null || ulimit -n 10240
 echo "open files: $(ulimit -n) max"
+# The player's settings (~/.bo2-native/env, one NAME=value per line, e.g. BO2_RENDER=1920x1200): read here, the
+# common path of every launch, so the app's double-click and the relay's menu mode switches both see them. The
+# bundle is read-only (its signature holds), the file is the player's. A variable already in the caller's
+# environment (the terminal) wins over the file. A template appears once, so the setting is discoverable.
+E="$HOME/.bo2-native/env"
+if [ ! -f "$E" ]; then mkdir -p "$HOME/.bo2-native" && printf '# Black Ops II settings: one NAME=value per line, read at every launch.\n# BO2_RENDER=1920x1200\n' > "$E" 2>/dev/null; fi
+if [ -f "$E" ]; then
+  while IFS='=' read -r k v; do
+    case "$k" in ''|'#'*|*[!A-Za-z0-9_]*) continue ;; esac   # empty, comment or not a name: skip
+    case "$k" in [0-9]*) continue ;; esac
+    [ -z "${!k+x}" ] && export "$k=$v"
+  done < "$E"
+fi
 MODE=${1:-campagne}; shift
 NOM=${BO2_NAME:+BO2_NAME=$BO2_NAME}
 case "$MODE:${BO2_PANNEAU:-0}" in
